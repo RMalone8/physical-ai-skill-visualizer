@@ -1,0 +1,247 @@
+{
+  "status": "plan",
+  "model": "preview · no model call",
+  "catalogCount": 51,
+  "links": [
+    { "from": "redhat-datasets", "to": "redhat-model-specs", "kind": "reference" },
+    { "from": "proposed-droid-eval", "to": "redhat-deploy-checkpoint", "kind": "reference" }
+  ],
+  "usage": { "input": 18420, "output": 3980 },
+  "trace": [
+    { "tool": "search_skills", "input": "DROID dataset LeRobot conversion", "result": "3 matches" },
+    { "tool": "search_skills", "input": "pi0.5 fine-tune VLA", "result": "2 matches" },
+    { "tool": "search_skills", "input": "policy evaluation DROID", "result": "2 matches" },
+    { "tool": "get_skill", "input": "proposed-droid-converter", "result": "found" },
+    { "tool": "get_skill", "input": "proposed-droid-eval", "result": "found" },
+    { "tool": "submit_plan", "input": "8 steps", "result": "validated" }
+  ],
+  "plan": {
+    "title": "Fine-tune pi0.5 on DROID, gate it, then serve it",
+    "summary": "Convert the DROID data to LeRobot v3, adapt pi0.5 with LoRA on a GPU pool, score it with DROID-appropriate evaluation, and stand up an openpi endpoint only after a human gate.",
+    "assumptions": [
+      "The dataset is DROID or DROID-format Franka teleoperation",
+      "The platform's pi05_droid checkpoint is the base model",
+      "Serving is for evaluation, not a production fleet"
+    ],
+    "agents": [
+      {
+        "id": "data",
+        "name": "Data agent",
+        "role": "Bring the dataset to a training-ready state",
+        "why": "Dataset work has its own failure modes (schema, conversion) and does not need GPU training privileges."
+      },
+      {
+        "id": "train",
+        "name": "Training agent",
+        "role": "Run and monitor the fine-tune",
+        "why": "Training consumes GPU-hours and should be isolated from data staging and serving changes."
+      },
+      {
+        "id": "eval",
+        "name": "Evaluation agent",
+        "role": "Score the checkpoint and assemble evidence",
+        "why": "Evaluation must be independent of the training agent, or the gate grades its own work."
+      },
+      {
+        "id": "serve",
+        "name": "Serving agent",
+        "role": "Stand up the endpoint after approval",
+        "why": "Serving changes are live and ephemeral; they need a separate permission boundary."
+      }
+    ],
+    "steps": [
+      {
+        "id": "s1",
+        "title": "Inspect the DROID dataset",
+        "detail": "Read the dataset metadata: three cameras, 8-dim action (7 Cartesian delta plus gripper), episode count, FPS and language instructions. Confirm the CCD-BY 4.0 license and freeze an episode-level eval split.",
+        "agentId": "data",
+        "skillId": "redhat-datasets",
+        "skillName": "datasets",
+        "owner": "redhat",
+        "layer": "Data",
+        "stage": "Curate",
+        "missing": false,
+        "proposed": null,
+        "substeps": [
+          { "title": "Check camera keys", "detail": "exterior_image_1_left, exterior_image_2_left, wrist_image_left", "skillId": null },
+          { "title": "Check action vector", "detail": "Sample rows for dead action vectors before conversion", "skillId": "redhat-datasets" }
+        ],
+        "alternatives": []
+      },
+      {
+        "id": "s2",
+        "title": "Convert DROID RLDS to LeRobot v3",
+        "detail": "Run the RLDS-to-LeRobot conversion with the camera mapping and normalization the pi0.5 DROID config expects. Stage the output on a PVC sized for the conversion, not the raw download.",
+        "agentId": "data",
+        "skillId": "proposed-droid-converter",
+        "skillName": "DROID to LeRobot converter (proposed)",
+        "owner": "proposed",
+        "layer": "Data",
+        "stage": "Curate",
+        "missing": false,
+        "proposed": null,
+        "substeps": [
+          { "title": "Map action space", "detail": "7 Cartesian delta + 1 gripper, keep the base normalization stats", "skillId": null },
+          { "title": "Write the split manifest", "detail": "Train and held-out episodes recorded by id", "skillId": null }
+        ],
+        "alternatives": [
+          { "name": "RLDS conversion", "note": "Native DROID distribution", "tradeoff": "Slower first pass; preserves original episode boundaries" },
+          { "name": "LeRobot Hub export", "note": "If a converted dataset already exists", "tradeoff": "Faster, but verify camera order and normalization" }
+        ]
+      },
+      {
+        "id": "s3",
+        "title": "Validate against the pi0.5 checklist",
+        "detail": "Compare the converted dataset with the pi0.5 DROID checklist row by row: camera count, state and action dims, FPS, instruction text. A mismatch trains without error and never converges.",
+        "agentId": "data",
+        "skillId": "redhat-model-specs",
+        "skillName": "model-specs",
+        "owner": "redhat",
+        "layer": "Model",
+        "stage": "Select",
+        "missing": false,
+        "proposed": null,
+        "substeps": [],
+        "alternatives": []
+      },
+      {
+        "id": "s4",
+        "title": "Provision the GPU pool and queues",
+        "detail": "Add a GPU machinepool, create a Kueue queue for the run, and pin the OpenPI image digest. The catalog has no skill for cluster provisioning.",
+        "agentId": "train",
+        "skillId": null,
+        "skillName": null,
+        "owner": null,
+        "layer": "Operations",
+        "stage": "Orchestrate",
+        "missing": true,
+        "proposed": {
+          "id": "gpu-provisioning",
+          "name": "GPU pool provisioning",
+          "when": "A training or eval run needs GPU capacity on the cluster.",
+          "summary": "Add machinepools, create Kueue queues, pin image digests and verify quota. Requires an explicit operator approval.",
+          "steps": [
+            "Check current quota and free capacity",
+            "Request a GPU machinepool with an approval record",
+            "Create the queue and label the namespace",
+            "Verify the OpenPI image digest and CUDA compatibility"
+          ]
+        },
+        "substeps": [],
+        "alternatives": []
+      },
+      {
+        "id": "s5",
+        "title": "Fine-tune pi0.5 on DROID with LoRA",
+        "detail": "Submit the OpenPI DROID config with LoRA on the base pi05_droid checkpoint. Log config, seed and dataset version as one run, and checkpoint to object storage.",
+        "agentId": "train",
+        "skillId": "proposed-vla-finetuning",
+        "skillName": "VLA fine-tuning recipes (proposed)",
+        "owner": "proposed",
+        "layer": "Model",
+        "stage": "Fine-Tune",
+        "missing": false,
+        "proposed": null,
+        "substeps": [
+          { "title": "Choose LoRA defaults", "detail": "Rank and learning rate from the OpenPI DROID recipe", "skillId": null },
+          { "title": "Log the run", "detail": "MLflow run with dataset hash and image digest", "skillId": null }
+        ],
+        "alternatives": [
+          { "name": "LoRA", "note": "Single GPU, fastest to first result", "tradeoff": "May underfit embodiment shifts" },
+          { "name": "Full fine-tune", "note": "More capacity", "tradeoff": "Multi-GPU, longer, higher risk of forgetting" }
+        ]
+      },
+      {
+        "id": "s6",
+        "title": "Evaluate the DROID checkpoint",
+        "detail": "DROID has no standard simulation suite. Score offline on held-out episodes, then add RoboArena pairwise runs or a real-robot A/B. Record trials, seeds and failure modes.",
+        "agentId": "eval",
+        "skillId": "proposed-droid-eval",
+        "skillName": "DROID evaluation (proposed)",
+        "owner": "proposed",
+        "layer": "Model",
+        "stage": "Evaluate",
+        "missing": false,
+        "proposed": null,
+        "substeps": [
+          { "title": "Offline action error", "detail": "Held-out episodes only; no leakage into training", "skillId": null },
+          { "title": "Real-robot A/B", "detail": "Same task suite, randomized order, fixed evaluation budget", "skillId": null }
+        ],
+        "alternatives": [
+          { "name": "Offline held-out", "note": "Cheap and fast", "tradeoff": "Does not measure task success" },
+          { "name": "RoboArena", "note": "Pairwise ranking on DROID hardware", "tradeoff": "Slow and needs external evaluators" }
+        ]
+      },
+      {
+        "id": "s7",
+        "title": "Gate the checkpoint",
+        "detail": "A human compares the eval report with the base checkpoint and records the decision and its scope. No catalog skill covers the approval itself.",
+        "agentId": "eval",
+        "skillId": null,
+        "skillName": null,
+        "owner": null,
+        "layer": "Model",
+        "stage": "Evaluate",
+        "missing": true,
+        "proposed": {
+          "id": "approval-gate",
+          "name": "Evaluation approval gate",
+          "when": "A fine-tune is about to be promoted to serving.",
+          "summary": "Collect eval evidence, record the named approver and the scope of the decision, then release the checkpoint.",
+          "steps": [
+            "Assemble the eval report with protocol and seeds",
+            "Record the named approver and decision scope",
+            "Release or reject the checkpoint"
+          ]
+        },
+        "substeps": [],
+        "alternatives": []
+      },
+      {
+        "id": "s8",
+        "title": "Serve the approved checkpoint",
+        "detail": "Deploy the checkpoint through openpi-runtime as a live endpoint, limiter to the DROID camera contract. Keep it ephemeral until the evaluation is complete; production serving is a separate step.",
+        "agentId": "serve",
+        "skillId": "redhat-deploy-checkpoint",
+        "skillName": "deploy-checkpoint",
+        "owner": "redhat",
+        "layer": "Serving",
+        "stage": "Deploy",
+        "missing": false,
+        "proposed": null,
+        "substeps": [],
+        "alternatives": [
+          { "name": "deploy-checkpoint", "note": "Live and ephemeral, fastest", "tradeoff": "Not GitOps; not for production" },
+          { "name": "policy-serving", "note": "Proposed production path", "tradeoff": "More work: canary, version pinning, monitoring" }
+        ]
+      }
+    ],
+    "missingSkills": [
+      {
+        "id": "gpu-provisioning",
+        "name": "GPU pool provisioning",
+        "when": "A training or eval run needs GPU capacity on the cluster.",
+        "summary": "Add machinepools, create Kueue queues, pin image digests and verify quota. Requires explicit approval.",
+        "steps": ["Check quota", "Request machinepool", "Create queue", "Verify image digest"]
+      },
+      {
+        "id": "approval-gate",
+        "name": "Evaluation approval gate",
+        "when": "A fine-tune is about to be promoted to serving.",
+        "summary": "Collect eval evidence, record the named approver and scope, then release the checkpoint.",
+        "steps": ["Assemble report", "Record approver", "Release or reject"]
+      }
+    ],
+    "risks": [
+      "pi0.5 weights are under the Gemma Terms of Use, not Apache-2.0; serving inherits the pass-through and revocation clause.",
+      "DROID has no standard simulation benchmark; offline action error alone does not predict task success.",
+      "The OpenPI protocol has no versioned spec; pin client and server versions together.",
+      "LeRobot PolicyServer had a pickle RCE (CVE-2026-25874); sandbox any alternative serving path."
+    ],
+    "nextQuestions": [
+      "Is the target a real Franka cell or simulation only?",
+      "What success rate would clear the gate?",
+      "Does the serving endpoint need to run off-cluster?"
+    ]
+  }
+}
